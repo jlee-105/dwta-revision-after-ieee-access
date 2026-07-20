@@ -163,107 +163,131 @@ class EdgeAwareGNNLayer(nn.Module):
 
 class EdgeAwareGNN_ACTOR(nn.Module):
     """
-    Edge-aware GNN Actor following BHGT framework structure.
+    Edge-aware GNN Actor with PARALLEL MULTI-POINTER decoding.
+
+    Unlike the original single global softmax over all W*T+1 (weapon,target)
+    pairs -- which decodes one edge per forward call and requires ~M*T calls
+    per episode -- this actor produces one independent softmax PER WEAPON,
+    each over {that weapon's compatible targets} u {no-op}, computed
+    simultaneously in a single forward pass. All weapons still share the same
+    GNN message-passing embeddings (global communication, per Sukhbaatar &
+    Fergus 2016 / Das et al. 2019 lineage), so coordination information is
+    not lost -- only the final OUTPUT layer becomes per-agent instead of
+    one system-wide joint choice. This is deliberately lighter than PARCO's
+    multi-pointer decoder: no learned conflict handler is used, since DWTA
+    has no hard exclusivity (multiple weapons may legally strike the same
+    target) -- coordination is expected to emerge from the shared embeddings
+    alone (the soft-coupling hypothesis under test).
     """
     def __init__(self, num_layers=3):
         super().__init__()
-        
+
         self.num_layers = num_layers
         self.gnn_layers = nn.ModuleList([
             EdgeAwareGNNLayer() for _ in range(num_layers)
         ])
-        
+
         # Residual edge scorer: residual block on edge embedding then score
         self.edge_residual = ResidualBlock(dim=EMBEDDING_DIM, hidden_dim=EMBEDDING_DIM, dropout=0.1)
         self.edge_score = nn.Linear(EMBEDDING_DIM, 1)
-        
-        # No-action scorer: project global state to EMB -> residual -> score
-        self.global_proj = nn.Linear(EMBEDDING_DIM * 2, EMBEDDING_DIM)
-        self.global_residual = ResidualBlock(dim=EMBEDDING_DIM, hidden_dim=EMBEDDING_DIM, dropout=0.1)
+
+        # Per-weapon no-op scorer: takes that weapon's own embedding plus a
+        # pooled global-context vector (all weapons + all targets), so each
+        # weapon's decision to skip is informed by system-wide state without
+        # requiring an explicit conflict-resolution step.
+        self.no_action_proj = nn.Linear(EMBEDDING_DIM * 3, EMBEDDING_DIM)
+        self.no_action_residual = ResidualBlock(dim=EMBEDDING_DIM, hidden_dim=EMBEDDING_DIM, dropout=0.1)
         self.no_action_score = nn.Linear(EMBEDDING_DIM, 1)
-        
+
         # For compatibility
         self.assignment_embedding = None
         self.current_state = None
-        
+
         # Add replay_memory for compatibility with BHGT sampling
         self.replay_memory = ReplayMemory(capacity=BUFFER_SIZE)
-        
+
         # Add optimizer for compatibility with BHGT training
         import torch.optim as optim
         self.optimizer = optim.Adam(
-            self.parameters(), 
-            lr=ACTOR_LEARNING_RATE, 
+            self.parameters(),
+            lr=ACTOR_LEARNING_RATE,
             weight_decay=ACTOR_WEIGHT_DECAY
         )
-        
+
         # Add learning rate scheduler
         self.lr_stepper = optim.lr_scheduler.StepLR(
             self.optimizer,
             step_size=50,  # Decrease LR every 50 epochs
             gamma=0.9      # Multiply LR by 0.9 at each step
         )
-        
+
     def forward(self, assignment_embedding, prob, mask):
         """
         Args:
             assignment_embedding: [batch, para, NUM_WEAPONS*NUM_TARGETS+1, 9]
             prob: [batch, para, num_weapons, num_targets] or None
-            mask: [batch, para, num_assignments+1]
+            mask: [batch, para, num_weapons, num_targets+1] -- per-weapon legality mask;
+                  mask[...,m,:-1] gates weapon m's compatible/available targets (Q_m,
+                  ammo, reload, time window), mask[...,m,-1] (no-op) is always True.
         Returns:
-            policy: [batch, para, num_assignments+1]
-            assignment_embedding: for compatibility
+            policy: [batch, para, num_weapons, num_targets+1] -- independent softmax
+                    per weapon over {targets, no-op}, computed simultaneously.
+            assignment_embedding: for compatibility (per weapon-target edge embeddings)
         """
         batch_size, para_size = assignment_embedding.shape[:2]
-        
+
         # Handle prob=None case
         if prob is None:
             num_weapons, num_targets = NUM_WEAPONS, NUM_TARGETS
         else:
             num_weapons, num_targets = prob.shape[2], prob.shape[3]
-        
+
         # Extract heterogeneous features from assignment encoding
         # Remove no-action and reshape
         n_feat = assignment_embedding.size(-1)
         assignments = assignment_embedding[:, :, :-1, :]  # [batch, para, W*T, F]
         features_reshaped = assignments.view(batch_size, para_size, num_weapons, num_targets, n_feat)
-        
+
         # Extract node and edge features
         weapon_features = features_reshaped[:, :, :, 0, :NUM_WEAPON_FEATURES]   # [batch, para, W, 5]
         target_features = features_reshaped[:, :, 0, :, NUM_WEAPON_FEATURES:NUM_WEAPON_FEATURES+NUM_TARGET_FEATURES]  # [batch, para, T, 4]
         edge_features = features_reshaped[:, :, :, :, -NUM_EDGE_FEATURES:]      # [batch, para, W, T, 1]
-        
-        # Apply GNN layers
+
+        # Apply GNN layers (unchanged: full message passing over all weapon/target nodes,
+        # so every weapon's embedding remains globally context-aware)
         weapon_h, target_h, edge_h = weapon_features, target_features, edge_features
         for layer in self.gnn_layers:
             weapon_h, target_h, edge_h = layer(weapon_h, target_h, edge_h)
-        
-        # Residual process for edges then score
+
+        # Per-(weapon,target) edge scores -- same as before, now interpreted as
+        # each weapon's local score over its own targets rather than pooled
+        # into one global flat vector.
         edge_h_res = self.edge_residual(edge_h)
         edge_scores = self.edge_score(edge_h_res).squeeze(-1)  # [batch, para, W, T]
-        edge_scores_flat = edge_scores.view(batch_size, para_size, num_weapons * num_targets)
-        
-        # No-action using global state with residual projection
+
+        # Per-weapon no-op score: weapon's own embedding + pooled global context
         global_weapon = weapon_h.mean(dim=2)  # [batch, para, hidden]
-        global_target = target_h.mean(dim=2)   # [batch, para, hidden]
-        global_state = torch.cat([global_weapon, global_target], dim=-1)
-        global_state_proj = self.global_proj(global_state)
-        global_state_res = self.global_residual(global_state_proj)
-        no_action_score = self.no_action_score(global_state_res).squeeze(-1)  # [batch, para]
-        
-        # Combine scores
-        all_scores = torch.cat([edge_scores_flat, no_action_score.unsqueeze(-1)], dim=-1)
-        
-        # Apply mask and softmax
+        global_target = target_h.mean(dim=2)  # [batch, para, hidden]
+        global_context = torch.cat([global_weapon, global_target], dim=-1)  # [batch, para, 2*hidden]
+        global_context_exp = global_context.unsqueeze(2).expand(-1, -1, num_weapons, -1)  # [batch, para, W, 2*hidden]
+        no_action_input = torch.cat([weapon_h, global_context_exp], dim=-1)  # [batch, para, W, 3*hidden]
+        no_action_hidden = self.no_action_proj(no_action_input)
+        no_action_hidden = self.no_action_residual(no_action_hidden)
+        no_action_score = self.no_action_score(no_action_hidden).squeeze(-1)  # [batch, para, W]
+
+        # Combine into per-weapon logits over {targets, no-op}
+        all_scores = torch.cat([edge_scores, no_action_score.unsqueeze(-1)], dim=-1)  # [batch, para, W, T+1]
+
+        # Apply per-weapon mask and independent softmax (last dim) per weapon
         all_scores = all_scores.masked_fill(~mask.bool(), float('-inf'))
-        policy = F.softmax(all_scores, dim=-1)
-        
+        policy = F.softmax(all_scores, dim=-1)  # [batch, para, W, T+1], simultaneous per-weapon distributions
+
         # Store for compatibility
         self.assignment_embedding = edge_h_res.view(batch_size, para_size, num_weapons * num_targets, -1)
         no_action_emb = torch.zeros(batch_size, para_size, 1, EMBEDDING_DIM, device=edge_h_res.device)
         self.assignment_embedding = torch.cat([self.assignment_embedding, no_action_emb], dim=2)
         self.current_state = self.assignment_embedding
-        
+
         return policy, self.assignment_embedding
 
 
@@ -302,35 +326,29 @@ class EdgeAwareGNN_CRITIC(nn.Module):
     def forward(self, state, mask):
         """
         Args:
-            state: [batch, para, num_assignments+1, 9] or [batch, num_assignments+1, 9]
-            mask: [batch, para, num_assignments+1] or [batch, num_assignments+1]
+            state: [batch, para, num_weapons*num_targets+1, 9] or [batch, num_assignments+1, 9]
+            mask: [batch, para, num_weapons, num_targets+1] -- the same per-weapon legality
+                  mask used by the actor (env.mask_per_weapon). Used both to recover the
+                  exact (num_weapons, num_targets) split -- replacing the previous
+                  square-root/factorization guess, which could silently pick the wrong
+                  split for ambiguous non-square sizes -- and to mask out illegal
+                  (weapon,target) pairs before pooling, so the value estimate is not
+                  diluted by currently-infeasible edges (e.g. a fully-reloading weapon).
         Returns:
             value: [batch, para, 1] or [batch, 1]
         """
         # Handle 3D input by adding para dimension
         if state.dim() == 3:
             state = state.unsqueeze(1)
-            
+        if mask.dim() == 3:
+            mask = mask.unsqueeze(1)
+
         batch_size, para_size = state.shape[:2]
-        
-        # Detect problem size dynamically from input tensor
-        num_assignments = state.size(2) - 1  # Remove no-action
-        # For now, assume square problems for simplicity in critic
-        # In practice, you might want to pass this information explicitly
-        estimated_size = int(num_assignments ** 0.5)
-        if estimated_size * estimated_size == num_assignments:
-            num_weapons = num_targets = estimated_size
-        else:
-            # Non-square problem - need to infer from tensor structure
-            # Use the weapon_to_target_prob tensor if available, or make an educated guess
-            # For now, let's try common factorizations
-            factors = []
-            for w in range(1, int(num_assignments**0.5) + 1):
-                if num_assignments % w == 0:
-                    factors.append((w, num_assignments // w))
-            # Pick the most balanced factorization
-            num_weapons, num_targets = min(factors, key=lambda x: abs(x[0] - x[1]))
-        
+
+        # Exact problem size from the per-weapon mask shape (no guessing needed)
+        num_weapons = mask.size(2)
+        num_targets = mask.size(3) - 1  # last column is the per-weapon no-op
+
         # Extract features same as actor
         n_feat = state.size(-1)
         assignments = state[:, :, :-1, :]
@@ -345,11 +363,20 @@ class EdgeAwareGNN_CRITIC(nn.Module):
         for layer in self.gnn_layers:
             weapon_h, target_h, edge_h = layer(weapon_h, target_h, edge_h)
         
-        # Global pooling for value estimation
-        weapon_global = weapon_h.mean(dim=2)  # [batch, para, 4]
-        target_global = target_h.mean(dim=2)   # [batch, para, 4]
-        edge_global = edge_h.mean(dim=(2, 3))  # [batch, para, 1]
-        
+        # Global pooling for value estimation.
+        # weapon_h / target_h are pooled unconditionally: a weapon's own state
+        # (e.g. "currently reloading") is itself informative and should not be
+        # masked out. edge_h, however, pools over (weapon,target) PAIRS, where
+        # illegal pairs (out of ammo, reload, incompatible, outside time window)
+        # carry no actionable information this step -- pool those out explicitly
+        # so they don't dilute the value estimate.
+        weapon_global = weapon_h.mean(dim=2)  # [batch, para, hidden]
+        target_global = target_h.mean(dim=2)  # [batch, para, hidden]
+
+        edge_mask = mask[..., :num_targets].float()  # [batch, para, W, T], 1 = legal pair
+        edge_legal_count = edge_mask.sum(dim=(2, 3), keepdim=False).clamp_min(1.0)  # [batch, para]
+        edge_global = (edge_h * edge_mask.unsqueeze(-1)).sum(dim=(2, 3)) / edge_legal_count.unsqueeze(-1)  # [batch, para, hidden]
+
         # Combine global features
         global_state = torch.cat([weapon_global, target_global, edge_global], dim=-1)  # [batch, para, 9]
         
@@ -386,7 +413,11 @@ if __name__ == "__main__":
     batch_size, para_size = 2, 1
     test_assignment = torch.randn(batch_size, para_size, NUM_WEAPONS * NUM_TARGETS + 1, NUM_FEATURES)
     test_prob = torch.randn(batch_size, para_size, NUM_WEAPONS, NUM_TARGETS)
-    test_mask = torch.ones(batch_size, para_size, NUM_WEAPONS * NUM_TARGETS + 1)
+    # Per-weapon mask: [batch, para, W, T+1], last column (no-op) always legal
+    test_mask = torch.cat([
+        torch.ones(batch_size, para_size, NUM_WEAPONS, NUM_TARGETS),
+        torch.ones(batch_size, para_size, NUM_WEAPONS, 1),
+    ], dim=-1)
     
     with torch.no_grad():
         policy, embeddings = actor(test_assignment, test_prob, test_mask)

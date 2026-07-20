@@ -229,10 +229,55 @@ class Environment:
                 
         # Update availability and actions
         self._batch_update_availability_and_actions()
-        
+
         # Update state encoding
         self._batch_update_state_encoding_for_time_step()
-        
+
+        return 0
+
+    def update_internal_variables_parallel(self, selected_actions):
+        """
+        Simultaneous per-weapon update for the parallel multi-pointer decoder.
+
+        Unlike `update_internal_variables`, which applies ONE (weapon,target) edge
+        per call (requiring the caller to invoke it once per weapon per time step),
+        this applies EVERY weapon's decision for the current time step in a single
+        call. Multiple weapons may legally select the same target in the same round
+        (DWTA has no hard exclusivity, unlike e.g. VRP) -- the per-target damage
+        update `V *= (1 - p)` is applied once per selecting weapon, and since
+        multiplication is commutative, the accumulated result is identical
+        regardless of the (arbitrary) order weapons are processed in below.
+
+        Args:
+            selected_actions: [batch, para, num_weapons] int tensor, each entry in
+                {0, ..., num_targets-1} for a target choice, or num_targets for no-op.
+        """
+        batch_size = selected_actions.size(0)
+        para_size = selected_actions.size(1)
+        num_weapons = selected_actions.size(2)
+
+        for batch_id in range(batch_size):
+            for par_id in range(para_size):
+                for weapon_index in range(num_weapons):
+                    target_index = selected_actions[batch_id, par_id, weapon_index].item()
+
+                    # Skip no-op (index == num_targets means "this weapon holds fire")
+                    if target_index == self.actual_num_targets:
+                        continue
+
+                    self._batch_update_target_values(batch_id, par_id, weapon_index, target_index)
+                    self._batch_update_weapon_assignments(batch_id, par_id, weapon_index, target_index)
+                    self._batch_update_weapon_status(batch_id, par_id, weapon_index)
+                    self._batch_update_ammunition(batch_id, par_id, weapon_index)
+                    self._batch_update_target_hit_count(batch_id, par_id, target_index)
+                    self._batch_update_cost(batch_id, par_id, weapon_index)
+
+        # Update availability and actions (rebuilds mask + mask_per_weapon for next round)
+        self._batch_update_availability_and_actions()
+
+        # Update state encoding
+        self._batch_update_state_encoding_for_time_step()
+
         return 0
 
     def _batch_update_target_values(self, batch_id, par_id, weapon_index, target_index):
@@ -425,6 +470,17 @@ class Environment:
         self.available_actions = available_actions.view(self.batch_size, self.para_size, -1)
         self.mask[:, :, :-1] = self.available_actions
         self.mask[:, :, NO_ACTION_INDEX] = 1.0
+
+        # Per-weapon mask for the parallel multi-pointer decoder: [batch, para, W, T+1].
+        # Reuses the same legality tensor `available_actions` (pre-flatten) so this stays
+        # consistent with the legacy flat `self.mask` by construction. No-op (last column)
+        # is always legal per weapon -- it is the fallback whenever weapon m has no
+        # available target this round (reloading, out of ammo, or no target in Q_m ready).
+        self.mask_per_weapon = torch.cat([
+            available_actions,
+            torch.ones(self.batch_size, self.para_size, self.actual_num_weapons, 1,
+                       device=DEVICE, dtype=available_actions.dtype)
+        ], dim=-1)
 
     def reward_calculation(self, alpha=None):
         """
